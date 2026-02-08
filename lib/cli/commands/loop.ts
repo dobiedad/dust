@@ -1,14 +1,15 @@
 /**
- * dust loop claude - Continuous Claude iteration on available tasks
+ * dust loop claude / dust loop codex - Continuous agent iteration on available tasks
  *
- * Runs Claude Code in a loop to work on tasks continuously:
+ * Runs an AI coding agent in a loop to work on tasks continuously:
  * 1. Sync with remote (git pull)
  * 2. Check for available tasks via `dust next`
  * 3. If no tasks, sleep and retry
- * 4. If tasks available, invoke Claude Code
+ * 4. If tasks available, invoke the agent
  * 5. Repeat until max iterations reached (default: 10)
  *
  * Usage: dust loop claude [max-iterations]
+ *        dust loop codex [max-iterations]
  * - max-iterations: Maximum number of task iterations (default: 10)
  * - Sleep iterations (when no tasks) don't count toward max
  *
@@ -18,6 +19,7 @@
 
 import { spawn as nodeSpawn } from 'node:child_process'
 import { run as claudeRun } from '../../claude/run'
+import { run as codexRun } from '../../codex/run'
 import type { CommandDependencies, CommandResult } from '../types'
 import { next } from './next'
 
@@ -29,6 +31,7 @@ export interface LoopWarningEvent {
 export interface LoopStartedEvent {
   type: 'loop.started'
   maxIterations: number
+  agentName?: string
 }
 
 export interface LoopSyncingEvent {
@@ -67,6 +70,21 @@ export interface ClaudeRawEvent {
   rawEvent: Record<string, unknown>
 }
 
+export interface CodexStartedEvent {
+  type: 'codex.started'
+}
+
+export interface CodexEndedEvent {
+  type: 'codex.ended'
+  success: boolean
+  error?: string
+}
+
+export interface CodexRawEvent {
+  type: 'codex.raw_event'
+  rawEvent: Record<string, unknown>
+}
+
 export interface LoopIterationCompleteEvent {
   type: 'loop.iteration_complete'
   iteration: number
@@ -89,6 +107,9 @@ export type DustWireEvent =
   | ClaudeStartedEvent
   | ClaudeEndedEvent
   | ClaudeRawEvent
+  | CodexStartedEvent
+  | CodexEndedEvent
+  | CodexRawEvent
   | LoopIterationCompleteEvent
   | LoopEndedEvent
 
@@ -101,7 +122,7 @@ export function formatEvent(event: DustWireEvent): string | null {
     case 'loop.warning':
       return '⚠️  WARNING: This command skips all permission checks. Only use in a sandbox environment!'
     case 'loop.started':
-      return `🔄 Starting dust loop claude (max ${event.maxIterations} iterations)...`
+      return `🔄 Starting dust loop ${event.agentName ?? 'claude'} (max ${event.maxIterations} iterations)...`
     case 'loop.syncing':
       return '🌍 Syncing with remote'
     case 'loop.sync_skipped':
@@ -119,7 +140,14 @@ export function formatEvent(event: DustWireEvent): string | null {
         ? '🤖 Claude session ended (success)'
         : `🤖 Claude session ended (error: ${event.error})`
     case 'claude.raw_event':
-      // Raw events are high-volume and not displayed to console
+      return null
+    case 'codex.started':
+      return '🤖 Starting Codex...'
+    case 'codex.ended':
+      return event.success
+        ? '🤖 Codex session ended (success)'
+        : `🤖 Codex session ended (error: ${event.error})`
+    case 'codex.raw_event':
       return null
     case 'loop.iteration_complete':
       return `📋 Completed iteration ${event.iteration}/${event.maxIterations}`
@@ -140,9 +168,18 @@ export interface EventPayload {
 
 export type PostEventFn = (url: string, payload: EventPayload) => Promise<void>
 
+// Agent-specific run function type
+type AgentRunFn = (
+  prompt: string,
+  options: {
+    spawnOptions?: Record<string, unknown>
+    onRawEvent?: (event: Record<string, unknown>) => void
+  }
+) => Promise<void>
+
 export interface LoopDependencies {
   spawn: typeof nodeSpawn
-  run: typeof claudeRun
+  run: AgentRunFn
   sleep: (ms: number) => Promise<void>
   postEvent: PostEventFn
 }
@@ -169,14 +206,25 @@ export function createDefaultDependencies(): LoopDependencies {
   }
 }
 
+export function createDefaultCodexDependencies(): LoopDependencies {
+  return {
+    spawn: nodeSpawn,
+    run: codexRun,
+    sleep: (ms: number) => new Promise(resolve => setTimeout(resolve, ms)),
+    postEvent: defaultPostEvent,
+  }
+}
+
 export function createEventPoster(
   eventsUrl: string | undefined,
   sessionId: string,
   postEvent: PostEventFn,
   onError: (error: unknown) => void,
-  getAgentSessionId?: () => string | undefined
+  getAgentSessionId?: () => string | undefined,
+  agentEventPrefix?: string
 ): EmitFn {
   let sequence = 0
+  const prefix = agentEventPrefix ?? 'claude.'
 
   return (event: DustWireEvent) => {
     if (!eventsUrl) return
@@ -189,9 +237,9 @@ export function createEventPoster(
       event,
     }
 
-    // Include agent info for claude.* events
-    if (event.type.startsWith('claude.')) {
-      payload.agentType = 'claude'
+    // Include agent info for agent-prefixed events
+    if (event.type.startsWith(prefix)) {
+      payload.agentType = prefix.slice(0, -1) // remove trailing dot
       const agentSessionId = getAgentSessionId?.()
       if (agentSessionId) {
         payload.agentSessionId = agentSessionId
@@ -258,11 +306,80 @@ export interface IterationOptions {
   onRawEvent?: (rawEvent: Record<string, unknown>) => void
 }
 
+/**
+ * Configuration for running a specific agent within the loop.
+ */
+export interface AgentConfig {
+  name: string
+  eventPrefix: string
+  makeSpawnOptions: (cwd: string) => Record<string, unknown>
+  makePrompt: (dustBin: string) => string
+}
+
+const claudeAgentConfig: AgentConfig = {
+  name: 'claude',
+  eventPrefix: 'claude.',
+  makeSpawnOptions: (cwd: string) => ({
+    cwd,
+    dangerouslySkipPermissions: true,
+    env: { DUST_UNATTENDED: '1' },
+  }),
+  makePrompt: () => 'go',
+}
+
+const codexAgentConfig: AgentConfig = {
+  name: 'codex',
+  eventPrefix: 'codex.',
+  makeSpawnOptions: (cwd: string) => ({
+    cwd,
+    dangerouslyBypassApprovals: true,
+    env: { DUST_UNATTENDED: '1' },
+  }),
+  makePrompt: (dustBin: string) =>
+    [
+      'You are working in a codebase managed by the dust task system.',
+      '',
+      'Follow these steps:',
+      `1. Run \`${dustBin} next\` to see available tasks`,
+      '2. Pick ONE task and read its file to understand the requirements',
+      `3. Run \`${dustBin} check\` to verify the project is in a good state`,
+      '4. Implement the task',
+      `5. Run \`${dustBin} check\` before committing`,
+      '6. Create a single atomic commit that includes:',
+      '   - All implementation changes',
+      '   - Deletion of the completed task file',
+      '   Use the task title as the commit message.',
+      '7. Push your commit to the remote repository',
+      '',
+      'Keep your change small and focused. One task, one commit.',
+    ].join('\n'),
+}
+
+function agentStartedEvent(config: AgentConfig): DustWireEvent {
+  return { type: `${config.name}.started` } as DustWireEvent
+}
+
+function agentEndedEvent(
+  config: AgentConfig,
+  success: boolean,
+  error?: string
+): DustWireEvent {
+  return { type: `${config.name}.ended`, success, error } as DustWireEvent
+}
+
+function agentRawEvent(
+  config: AgentConfig,
+  rawEvent: Record<string, unknown>
+): DustWireEvent {
+  return { type: `${config.name}.raw_event`, rawEvent } as DustWireEvent
+}
+
 export async function runOneIteration(
   dependencies: CommandDependencies,
   loopDependencies: LoopDependencies,
   emit: EmitFn,
-  options: IterationOptions = {}
+  options: IterationOptions = {},
+  agentConfig: AgentConfig = claudeAgentConfig
 ): Promise<IterationResult> {
   const { context } = dependencies
   const { spawn, run } = loopDependencies
@@ -279,7 +396,7 @@ export async function runOneIteration(
       reason: pullResult.message ?? 'unknown error',
     })
 
-    emit({ type: 'claude.started' })
+    emit(agentStartedEvent(agentConfig))
     const prompt = `git pull failed with the following error:
 
 ${pullResult.message}
@@ -293,22 +410,18 @@ Make sure the repository is in a clean state and synced with remote before finis
 
     try {
       await run(prompt, {
-        spawnOptions: {
-          cwd: context.cwd,
-          dangerouslySkipPermissions: true,
-          env: { DUST_UNATTENDED: '1' },
-        },
+        spawnOptions: agentConfig.makeSpawnOptions(context.cwd),
         onRawEvent,
       })
-      emit({ type: 'claude.ended', success: true })
+      emit(agentEndedEvent(agentConfig, true))
       return 'resolved_pull_conflict'
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error)
       context.stderr(
-        `Claude failed to resolve git pull conflict: ${errorMessage}`
+        `${agentConfig.name === 'claude' ? 'Claude' : 'Codex'} failed to resolve git pull conflict: ${errorMessage}`
       )
-      emit({ type: 'claude.ended', success: false, error: errorMessage })
+      emit(agentEndedEvent(agentConfig, false, errorMessage))
     }
   }
 
@@ -321,25 +434,25 @@ Make sure the repository is in a clean state and synced with remote before finis
     return 'no_tasks'
   }
 
-  // Step 3: Invoke Claude Code
+  // Step 3: Invoke agent
   emit({ type: 'loop.tasks_found' })
-  emit({ type: 'claude.started' })
+  emit(agentStartedEvent(agentConfig))
 
   try {
-    await run('go', {
-      spawnOptions: {
-        cwd: context.cwd,
-        dangerouslySkipPermissions: true,
-        env: { DUST_UNATTENDED: '1' },
-      },
+    const dustBin =
+      dependencies.context.binaryPath ?? dependencies.settings.dustCommand
+    await run(agentConfig.makePrompt(dustBin), {
+      spawnOptions: agentConfig.makeSpawnOptions(context.cwd),
       onRawEvent,
     })
-    emit({ type: 'claude.ended', success: true })
+    emit(agentEndedEvent(agentConfig, true))
     return 'ran_claude'
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error)
-    context.stderr(`Claude exited with error: ${errorMessage}`)
-    emit({ type: 'claude.ended', success: false, error: errorMessage })
+    context.stderr(
+      `${agentConfig.name === 'claude' ? 'Claude' : 'Codex'} exited with error: ${errorMessage}`
+    )
+    emit(agentEndedEvent(agentConfig, false, errorMessage))
     return 'claude_error'
   }
 }
@@ -355,9 +468,10 @@ export function parseMaxIterations(commandArguments: string[]): number {
   return parsed
 }
 
-export async function loopClaude(
+async function runLoop(
   dependencies: CommandDependencies,
-  loopDependencies: LoopDependencies = createDefaultDependencies()
+  loopDependencies: LoopDependencies,
+  agentConfig: AgentConfig
 ): Promise<CommandResult> {
   const { context, settings } = dependencies
   const { postEvent } = loopDependencies
@@ -374,7 +488,8 @@ export async function loopClaude(
       const message = error instanceof Error ? error.message : String(error)
       context.stderr(`Event POST failed: ${message}`)
     },
-    () => agentSessionId
+    () => agentSessionId,
+    agentConfig.eventPrefix
   )
 
   const emit: EmitFn = event => {
@@ -386,7 +501,7 @@ export async function loopClaude(
   }
 
   emit({ type: 'loop.warning' })
-  emit({ type: 'loop.started', maxIterations })
+  emit({ type: 'loop.started', maxIterations, agentName: agentConfig.name })
   context.stdout('   Press Ctrl+C to stop')
   context.stdout('')
 
@@ -399,7 +514,7 @@ export async function loopClaude(
       if (typeof rawEvent.session_id === 'string' && rawEvent.session_id) {
         agentSessionId = rawEvent.session_id
       }
-      emit({ type: 'claude.raw_event', rawEvent })
+      emit(agentRawEvent(agentConfig, rawEvent))
     }
   }
 
@@ -409,13 +524,14 @@ export async function loopClaude(
       dependencies,
       loopDependencies,
       emit,
-      iterationOptions
+      iterationOptions,
+      agentConfig
     )
 
     if (result === 'no_tasks') {
       await loopDependencies.sleep(SLEEP_INTERVAL_MS)
     } else {
-      // Count iterations where Claude actually ran (ran_claude, claude_error, resolved_pull_conflict)
+      // Count iterations where the agent actually ran
       completedIterations++
       emit({
         type: 'loop.iteration_complete',
@@ -427,4 +543,18 @@ export async function loopClaude(
 
   emit({ type: 'loop.ended', maxIterations })
   return { exitCode: 0 }
+}
+
+export async function loopClaude(
+  dependencies: CommandDependencies,
+  loopDependencies: LoopDependencies = createDefaultDependencies()
+): Promise<CommandResult> {
+  return runLoop(dependencies, loopDependencies, claudeAgentConfig)
+}
+
+export async function loopCodex(
+  dependencies: CommandDependencies,
+  loopDependencies: LoopDependencies = createDefaultCodexDependencies()
+): Promise<CommandResult> {
+  return runLoop(dependencies, loopDependencies, codexAgentConfig)
 }

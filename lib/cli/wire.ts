@@ -100,6 +100,7 @@ export async function wireEntry(
       cwd: processPrimitives.cwd(),
       stdout: consolePrimitives.log,
       stderr: consolePrimitives.error,
+      binaryPath: processPrimitives.argv[1],
     },
     fileSystem,
     glob,

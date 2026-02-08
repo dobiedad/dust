@@ -6,6 +6,7 @@ export interface CommandContext {
   cwd: string
   stdout: (message: string) => void
   stderr: (message: string) => void
+  binaryPath?: string
 }
 
 export interface CommandResult {

@@ -7,6 +7,7 @@ import {
 } from '../../test/test-utilities'
 import type { CommandDependencies } from '../types'
 import {
+  createDefaultCodexDependencies,
   createDefaultDependencies,
   createEventPoster,
   type DustWireEvent,
@@ -17,6 +18,7 @@ import {
   hasAvailableTasks,
   type LoopDependencies,
   loopClaude,
+  loopCodex,
   type PostEventFn,
   parseMaxIterations,
   runOneIteration,
@@ -1368,5 +1370,283 @@ describe('integration: HTTP event posting', () => {
     } finally {
       server.close()
     }
+  })
+})
+
+describe('createDefaultCodexDependencies', () => {
+  test('returns object with spawn, run, sleep, and postEvent functions', () => {
+    const loopDependencies = createDefaultCodexDependencies()
+    expect(typeof loopDependencies.spawn).toBe('function')
+    expect(typeof loopDependencies.run).toBe('function')
+    expect(typeof loopDependencies.sleep).toBe('function')
+    expect(typeof loopDependencies.postEvent).toBe('function')
+  })
+
+  test('sleep function resolves after given time', async () => {
+    const loopDependencies = createDefaultCodexDependencies()
+    await expect(loopDependencies.sleep(0)).resolves.toBeUndefined()
+  })
+})
+
+describe('formatEvent codex events', () => {
+  test('formats codex.started', () => {
+    expect(formatEvent({ type: 'codex.started' })).toBe('🤖 Starting Codex...')
+  })
+
+  test('formats codex.ended success', () => {
+    expect(formatEvent({ type: 'codex.ended', success: true })).toBe(
+      '🤖 Codex session ended (success)'
+    )
+  })
+
+  test('formats codex.ended error', () => {
+    expect(
+      formatEvent({ type: 'codex.ended', success: false, error: 'API error' })
+    ).toBe('🤖 Codex session ended (error: API error)')
+  })
+
+  test('returns null for codex.raw_event', () => {
+    const result = formatEvent({
+      type: 'codex.raw_event',
+      rawEvent: { type: 'turn.started' },
+    })
+    expect(result).toBeNull()
+  })
+
+  test('formats loop.started with codex agent name', () => {
+    expect(
+      formatEvent({
+        type: 'loop.started',
+        maxIterations: 5,
+        agentName: 'codex',
+      })
+    ).toBe('🔄 Starting dust loop codex (max 5 iterations)...')
+  })
+})
+
+describe('loopCodex', () => {
+  test('outputs startup message with codex agent name', async () => {
+    const dependencies = createDependencies()
+    dependencies.arguments = ['3']
+    const context = dependencies.context as ReturnType<
+      typeof createContextEmulator
+    >
+    const loopDeps = createLoopDeps({
+      sleep: async () => {
+        throw new LoopBreaker()
+      },
+    })
+
+    try {
+      await loopCodex(dependencies, loopDeps)
+    } catch (e) {
+      if (!(e instanceof LoopBreaker)) throw e
+    }
+
+    expect(context.stdoutLines.join('\n')).toContain(
+      '🔄 Starting dust loop codex (max 3 iterations)'
+    )
+    expect(context.stdoutLines.join('\n')).toContain('Ctrl+C')
+  })
+
+  test('emits codex.started and codex.ended events', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    const context = dependencies.context as ReturnType<
+      typeof createContextEmulator
+    >
+    const loopDeps = createLoopDeps({
+      run: async () => {},
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    expect(context.stdoutLines.join('\n')).toContain('🤖 Starting Codex...')
+    expect(context.stdoutLines.join('\n')).toContain(
+      '🤖 Codex session ended (success)'
+    )
+  })
+
+  test('outputs codex.ended error message when Codex fails', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    const context = dependencies.context as ReturnType<
+      typeof createContextEmulator
+    >
+    const loopDeps = createLoopDeps({
+      run: async () => {
+        throw new Error('Codex crashed')
+      },
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    expect(context.stdoutLines.join('\n')).toContain(
+      '🤖 Codex session ended (error: Codex crashed)'
+    )
+  })
+
+  test('passes dangerouslyBypassApprovals in spawn options', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    let capturedSpawnOptions: Record<string, unknown> | undefined
+    const loopDeps = createLoopDeps({
+      run: async (_prompt, options) => {
+        const runOptions = options as {
+          spawnOptions?: Record<string, unknown>
+        }
+        capturedSpawnOptions = runOptions?.spawnOptions
+      },
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    expect(capturedSpawnOptions).toBeDefined()
+    expect(capturedSpawnOptions?.dangerouslyBypassApprovals).toBe(true)
+    expect(capturedSpawnOptions?.cwd).toBe('/project')
+  })
+
+  test('posts events with codex agentType when eventsUrl is configured', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    dependencies.settings = {
+      dustCommand: 'dust',
+      eventsUrl: 'http://example.com/events',
+    }
+    const postedEvents: { url: string; payload: EventPayload }[] = []
+    const loopDeps = createLoopDeps({
+      run: async () => {},
+      postEvent: async (url, payload) => {
+        postedEvents.push({ url, payload })
+      },
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    // Check for codex.started and codex.ended events with agentType
+    const codexStarted = postedEvents.find(
+      event => event.payload.event.type === 'codex.started'
+    )
+    const codexEnded = postedEvents.find(
+      event => event.payload.event.type === 'codex.ended'
+    )
+    expect(codexStarted).toBeDefined()
+    expect(codexStarted?.payload.agentType).toBe('codex')
+    expect(codexEnded).toBeDefined()
+    expect(codexEnded?.payload.agentType).toBe('codex')
+  })
+
+  test('handles Codex failure when resolving git pull conflict', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    const context = dependencies.context as ReturnType<
+      typeof createContextEmulator
+    >
+    const loopDeps = createLoopDeps({
+      spawn: (() => {
+        const proc = new EventEmitter() as EventEmitter & {
+          stdout: EventEmitter | null
+          stderr: EventEmitter
+        }
+        proc.stdout = null
+        proc.stderr = new EventEmitter()
+        setTimeout(() => {
+          proc.stderr.emit('data', Buffer.from('conflict'))
+          proc.emit('close', 1)
+        }, 0)
+        return proc as unknown as ChildProcess
+      }) as LoopDependencies['spawn'],
+      run: async () => {
+        throw new Error('Codex crashed')
+      },
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    expect(context.stderrLines.join('\n')).toContain(
+      'Codex failed to resolve git pull conflict'
+    )
+  })
+
+  test('passes descriptive prompt to Codex with dust commands', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['1']
+    let capturedPrompt: string | undefined
+    const loopDeps = createLoopDeps({
+      run: async prompt => {
+        capturedPrompt = prompt
+      },
+    })
+
+    await loopCodex(dependencies, loopDeps)
+
+    expect(capturedPrompt).toBeDefined()
+    expect(capturedPrompt).toContain('dust next')
+    expect(capturedPrompt).toContain('dust check')
+    expect(capturedPrompt).toContain('task')
+  })
+
+  test('exits after max iterations', async () => {
+    const dependencies = createDependencies({
+      project: {
+        '.dust': {
+          tasks: { 'task.md': '# Task\n\n## Blocked By\n\n(none)' },
+        },
+      },
+    })
+    dependencies.arguments = ['3']
+    const context = dependencies.context as ReturnType<
+      typeof createContextEmulator
+    >
+    let runCount = 0
+    const loopDeps = createLoopDeps({
+      run: async () => {
+        runCount++
+      },
+    })
+
+    const result = await loopCodex(dependencies, loopDeps)
+
+    expect(runCount).toBe(3)
+    expect(result.exitCode).toBe(0)
+    expect(context.stdoutLines.join('\n')).toContain(
+      '🏁 Reached max iterations (3)'
+    )
   })
 })
